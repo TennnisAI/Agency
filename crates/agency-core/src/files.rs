@@ -1042,6 +1042,9 @@ pub struct BinaryFile {
     pub bytes: Vec<u8>,
     pub mime: &'static str,
     pub too_large: bool,
+    /// The file as it stood when `bytes` was read, so an open image or PDF can
+    /// follow a rewrite the way a text tab does (AGE-284).
+    pub stat: FileStat,
 }
 
 /// MIME type by extension for the preview formats the UI knows how to render.
@@ -1083,10 +1086,12 @@ pub fn read_file_bytes(root: &Path, rel: &str) -> Result<BinaryFile> {
     let path = resolve_within(root, rel)?;
     let mime = mime_for(rel);
     let meta = std::fs::metadata(&path)?;
+    // Before the read, for the reason `read_file` gives.
+    let stat = FileStat::of(&meta);
     if meta.len() > MAX_BINARY_BYTES {
-        return Ok(BinaryFile { bytes: Vec::new(), mime, too_large: true });
+        return Ok(BinaryFile { bytes: Vec::new(), mime, too_large: true, stat });
     }
-    Ok(BinaryFile { bytes: std::fs::read(&path)?, mime, too_large: false })
+    Ok(BinaryFile { bytes: std::fs::read(&path)?, mime, too_large: false, stat })
 }
 
 #[cfg(test)]
@@ -1377,6 +1382,41 @@ mod corpus_stats_tests {
 
         // Jail escape is an error, not a silent skip.
         assert!(read_markdown_files(root, "docs", &["../a.md".to_string()]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod open_file_stat_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    // An open image tab keeps the signature its read came with and re-reads
+    // whenever the poll's `stat_file` disagrees (AGE-284). The two have to agree
+    // on an untouched file, or the tab re-reads the whole file every tick.
+    #[test]
+    fn a_binary_read_signs_for_what_stat_file_reports() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("shot.png"), [0x89, b'P', b'N', b'G']).unwrap();
+
+        let read = read_file_bytes(root, "shot.png").unwrap();
+        assert_eq!(read.stat, stat_file(root, "shot.png").unwrap());
+        assert_eq!(read.stat.size, 4);
+
+        std::fs::write(root.join("shot.png"), [0x89, b'P', b'N', b'G', 0, 1]).unwrap();
+        assert_ne!(read.stat, stat_file(root, "shot.png").unwrap());
+    }
+
+    #[test]
+    fn a_too_large_binary_still_carries_its_signature() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let f = std::fs::File::create(root.join("big.mp4")).unwrap();
+        f.set_len(MAX_BINARY_BYTES + 1).unwrap();
+
+        let read = read_file_bytes(root, "big.mp4").unwrap();
+        assert!(read.too_large);
+        assert_eq!(read.stat, stat_file(root, "big.mp4").unwrap());
     }
 }
 

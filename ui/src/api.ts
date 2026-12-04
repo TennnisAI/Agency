@@ -2124,7 +2124,7 @@ export const statFile = (root: FileRoot, relPath: string) =>
 export const fileHasConflictMarkers = (root: FileRoot, relPath: string) =>
   invoke<boolean>("file_has_conflict_markers", { root, relPath });
 
-export interface BinaryContents {
+export interface BinaryContents extends FileStat {
   b64: string;
   mime: string;
   tooLarge: boolean;

@@ -3310,6 +3310,8 @@ pub struct BinaryContents {
     pub b64: String,
     pub mime: String,
     pub too_large: bool,
+    #[serde(flatten)]
+    pub stat: agency_core::files::FileStat,
 }
 
 /// Case-insensitive lookup of a project's top-level `docs` directory. Returns
@@ -3522,5 +3524,6 @@ pub async fn read_file_base64(
         b64: STANDARD.encode(&f.bytes),
         mime: f.mime.to_string(),
         too_large: f.too_large,
+        stat: f.stat,
     })
 }

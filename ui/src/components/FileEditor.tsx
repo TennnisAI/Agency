@@ -123,6 +123,9 @@ const FileEditor = forwardRef<FileEditorHandle, {
   // result, so the next tick re-reads once, finds the text equal, and records
   // the signature then.
   const seenStatRef = useRef<FileStat | null>(null);
+  // Bumped by every (re)load of the tab's file, so a read still in flight when
+  // the tab moves to another file can tell it is stale.
+  const loadGenRef = useRef(0);
   // Binary payload (data URL) for image/pdf files.
   const [dataUrl, setDataUrl] = useState("");
   // Preview toggle for md/html/svg. previewContent holds sanitized HTML for
@@ -221,7 +224,7 @@ const FileEditor = forwardRef<FileEditorHandle, {
   // The file changed underneath us — edited in Finder, or written by an agent
   // working in the same tree — while its tab sat open. Re-read when the window
   // comes back, which is the moment after the detour that caused it (AGE-162),
-  // and while it stays in front, whenever the poll below sees the file move
+  // and while it can be seen, whenever the poll below sees the file move
   // (AGE-228: an agent's edit to the open file showed nothing until the tab
   // was closed and the file reopened, because focus never changed hands).
   //
@@ -256,32 +259,73 @@ const FileEditor = forwardRef<FileEditorHandle, {
     }
   };
 
-  useEffect(() => {
-    const onFocus = () => { void syncFromDisk.current(); };
-    window.addEventListener("focus", onFocus);
-    return () => window.removeEventListener("focus", onFocus);
-  }, []);
+  // An image, PDF or media file has no text to merge into: it is read again
+  // whole. An agent regenerating a screenshot or a chart left the tab on the
+  // old picture until it was closed and reopened (AGE-284).
+  const isMedia = vk.kind !== "text";
+  const syncMedia = useRef(async () => {});
+  syncMedia.current = async () => {
+    const gen = loadGenRef.current;
+    try {
+      const bc = await readFileBase64(root, path);
+      if (loadGenRef.current !== gen) return;
+      seenStatRef.current = { mtimeMs: bc.mtimeMs, size: bc.size };
+      if (bc.tooLarge) { setStatus("tooLarge"); return; }
+      setDataUrl(`data:${bc.mime};base64,${bc.b64}`);
+      setStatus("ready");
+    } catch {
+      // Gone or renamed, as for text: the last good picture stays.
+    }
+  };
 
   // The poll: stat the file on the tree's own two-second cadence and re-read
   // only when the signature moves. A stat is cheap enough for every warm tab,
   // active or not, so switching to a tab shows the current text rather than
-  // a tick-old one. Nobody is reading the editor while another app is in
-  // front; the focus listener above catches up on that stretch.
+  // a tick-old one.
   const pollDisk = useRef(async () => {});
   pollDisk.current = async () => {
     const view = viewRef.current;
-    if (!view || dirtyRef.current) return;
+    // A media tab has nothing to compare with until its first read lands.
+    if (isMedia ? seenStatRef.current === null : !view || dirtyRef.current) return;
+    const gen = loadGenRef.current;
     try {
       const now = await statFile(root, path);
+      if (loadGenRef.current !== gen) return;
+      if (!mayHaveChanged(seenStatRef.current, now)) return;
+      if (isMedia) {
+        await syncMedia.current();
+        return;
+      }
       if (viewRef.current !== view || dirtyRef.current) return;
-      if (mayHaveChanged(seenStatRef.current, now)) await syncFromDisk.current();
+      await syncFromDisk.current();
     } catch {
       // Gone or renamed: the tree's sweep reports it; the last good text stays.
     }
   };
 
+  // Text is re-read outright, as it always was on focus; a media file only
+  // when its stat says so, so a focus change never re-reads a large video.
+  const catchUp = useRef(() => {});
+  catchUp.current = () => { void (isMedia ? pollDisk.current() : syncFromDisk.current()); };
+
   useEffect(() => {
-    const tick = () => { if (document.hasFocus()) void pollDisk.current(); };
+    const onFocus = () => catchUp.current();
+    const onVisible = () => { if (document.visibilityState === "visible") catchUp.current(); };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, []);
+
+  // Polled while the window can be seen, not only while it has focus. The
+  // focus gate meant a file popped out into its own window (AGE-252) and set
+  // beside the agent writing it never moved: the user's focus was in the main
+  // window, on the agent, the whole time (AGE-284). A hidden or minimised
+  // window still skips the tick; the listeners above catch up when it returns.
+  useEffect(() => {
+    const tick = () => { if (document.visibilityState === "visible") void pollDisk.current(); };
     const t = window.setInterval(tick, 2000);
     return () => window.clearInterval(t);
   }, []);
@@ -311,6 +355,7 @@ const FileEditor = forwardRef<FileEditorHandle, {
 
   useEffect(() => {
     let cancelled = false;
+    loadGenRef.current += 1;
     setStatus("loading");
     markDirtyRef.current(false);
     seenStatRef.current = null;
@@ -323,6 +368,7 @@ const FileEditor = forwardRef<FileEditorHandle, {
     if (vk.kind === "image" || vk.kind === "pdf" || vk.kind === "audio" || vk.kind === "video") {
       readFileBase64(root, path).then((bc) => {
         if (cancelled) return;
+        seenStatRef.current = { mtimeMs: bc.mtimeMs, size: bc.size };
         if (bc.tooLarge) { setStatus("tooLarge"); return; }
         setDataUrl(`data:${bc.mime};base64,${bc.b64}`);
         setStatus("ready");
@@ -363,6 +409,12 @@ const FileEditor = forwardRef<FileEditorHandle, {
             if (!u.docChanged) return;
             markDirtyRef.current(true);
             onFindContentChange.current();
+            // The preview is drawn from the doc, so it has to be redrawn when
+            // the doc moves under it. It was drawn only on the switch to it,
+            // and markdown opens on its preview: an agent's edit to an open
+            // plan or README landed in the hidden code view while the page
+            // being read stayed as it was until the tab was reopened (AGE-284).
+            if (previewingRef.current) refreshPreviewRef.current();
           }),
         ],
       });
@@ -411,24 +463,30 @@ const FileEditor = forwardRef<FileEditorHandle, {
     return () => window.removeEventListener("wordwrapchange", onWrap);
   }, []);
 
-  // Render the preview from the live editor doc (unsaved edits included).
-  function renderPreview() {
+  // The preview of the live editor doc (unsaved edits included).
+  function previewSource(): string {
     const doc = viewRef.current?.state.doc.toString() ?? "";
     if (vk.kind === "text" && vk.preview === "md") {
-      setPreviewContent(renderMarkdown(doc, { labelFences: true }));
+      return renderMarkdown(doc, { labelFences: true });
     } else if (vk.kind === "text" && vk.preview === "html") {
       // data: URL, not srcDoc: srcdoc documents inherit the app's strict CSP,
       // which blocks the page's own scripts — and design-handoff HTML is
       // usually script-rendered, so it previewed blank. A data: frame (already
       // allowed by frame-src, same as the PDF path) gets an opaque origin.
-      setPreviewContent(`data:text/html;charset=utf-8,${encodeURIComponent(doc)}`);
+      return `data:text/html;charset=utf-8,${encodeURIComponent(doc)}`;
     } else if (vk.kind === "text" && vk.preview === "svg") {
-      setPreviewContent(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(doc)}`);
+      return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(doc)}`;
     }
+    return "";
+  }
+  function renderPreview() {
+    setPreviewContent(previewSource());
     setPreviewing(true);
   }
   const showPreviewRef = useRef(renderPreview);
   showPreviewRef.current = renderPreview;
+  const refreshPreviewRef = useRef(() => {});
+  refreshPreviewRef.current = () => setPreviewContent(previewSource());
 
   // Each toggle clears the side being left first: the bar closes on the
   // switch, and match paint left in a hidden editor would reappear with no bar

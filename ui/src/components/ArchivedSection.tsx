@@ -10,6 +10,7 @@ import {
   discardArchivedRuns,
 } from "../api";
 import { useRuns } from "../store/runs";
+import { runName } from "../agents";
 import { restorable, restoreTitle } from "../lib/restore";
 import { toastError, toastInfo, toastSuccess } from "../lib/toast";
 import ConfirmDialog from "./ConfirmDialog";
@@ -224,6 +225,10 @@ export default function ArchivedSection() {
         shown.map((r) => {
           const hit = q ? hits?.byId.get(r.id) : undefined;
           const readable = !!(r.archived?.hasRecord || r.archived?.hasConversation);
+          // The title, not the prompt: a run started with `/model` read
+          // "claude: /model" in the archive however it had been renamed, since
+          // a rename writes only the title and this row skipped it.
+          const name = `${r.agent}: ${runName(r)}`;
           return (
           <div key={r.id} className={pending ? "archived-stale" : undefined}>
             <div className="archived-row">
@@ -246,11 +251,11 @@ export default function ArchivedSection() {
                   disabled={busy}
                   onClick={() => setReading({ run: r })}
                 >
-                  {r.agent}: {r.prompt || r.branch}
+                  {name}
                 </button>
               ) : (
-                <span className="archived-name" title={`${r.agent}: ${r.prompt || r.branch}`}>
-                  {r.agent}: {r.prompt || r.branch}
+                <span className="archived-name" title={name}>
+                  {name}
                 </span>
               )}
               <div className="archived-acts">
